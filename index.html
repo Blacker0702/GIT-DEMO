@@ -101,7 +101,7 @@ async function start() {
     setStatus("把手放進畫面中央，比出字母。");
     requestAnimationFrame(loop);
   } catch (e) {
-    setStatus("啟動失敗：" + e.message, true);
+    setStatus("啟動失敗：" + e.name + "｜" + e.message, true);
     $("start").disabled = false;
   }
 }
