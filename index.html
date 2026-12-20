@@ -108,7 +108,7 @@ async function start() {
 async function openCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    video: { facingMode: { ideal: facing } }, audio: false });
   video.srcObject = stream;
   await video.play();
   view.width = video.videoWidth; view.height = video.videoHeight;
