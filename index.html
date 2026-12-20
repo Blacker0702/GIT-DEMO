@@ -81,7 +81,7 @@ const prev = $("prev"), pctx = prev.getContext("2d");
 const small = document.createElement("canvas"); small.width = small.height = 28;
 const sctx = small.getContext("2d", { willReadFrequently: true });
 
-let session, stream, facing = "user", running = false, busy = false;
+let session, stream, facing = "environment", running = false, busy = false;
 let last = { letter: null, conf: 0, ms: 0 };
 const hist = [];
 const typer = { text: "", cand: null, t0: 0, tc: 0, locked: false };
@@ -92,23 +92,37 @@ function render() { $("txt").textContent = typer.text + "▏"; }
 /* ---------- 啟動 ---------- */
 async function start() {
   $("start").disabled = true;
-  setStatus("載入模型…");
   try {
+    setStatus("開啟相機…");
+    await openCam();
+    setStatus("載入模型…");
     ort.env.wasm.numThreads = 1;
     session = await ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
-    await openCam();
     running = true; $("start").hidden = true;
     setStatus("把手放進畫面中央，比出字母。");
     requestAnimationFrame(loop);
   } catch (e) {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     setStatus("啟動失敗：" + e.name + "｜" + e.message, true);
     $("start").disabled = false;
   }
 }
 async function openCam() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: facing } }, audio: false });
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  video.srcObject = null;
+  const other = facing === "user" ? "environment" : "user";
+  const tries = [
+    [facing, { video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }],
+    [facing, { video: { facingMode: { ideal: facing } }, audio: false }],
+    [other,  { video: { facingMode: { ideal: other } }, audio: false }],
+    [facing, { video: true, audio: false }]
+  ];
+  let err;
+  for (const [f, c] of tries) {
+    try { stream = await navigator.mediaDevices.getUserMedia(c); facing = f; break; }
+    catch (e) { err = e; await new Promise(r => setTimeout(r, 300)); }
+  }
+  if (!stream) throw err;
   video.srcObject = stream;
   await video.play();
   view.width = video.videoWidth; view.height = video.videoHeight;
