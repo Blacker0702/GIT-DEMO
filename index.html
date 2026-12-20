@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>手語字母打字</title>
+<meta name="claude:search" content="手機瀏覽器上的手語字母辨識打字工具。用相機比出手語字母，連續維持手勢即可打字，並可傳送到 Telegram。">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
+<style>
+:root{--bg:#0f1b2d;--panel:#1a2b46;--line:#2e4468;--text:#eef3f9;--mute:#9db0c9;--accent:#5cc8ff;--bad:#ff8a80;
+box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,"Noto Sans TC","PingFang TC",sans-serif}
+main{max-width:520px;margin:0 auto;padding:12px}
+h1{font-size:1.15rem;margin:4px 0 10px}
+.stage{position:relative;border-radius:10px;overflow:hidden;background:#000}
+#view{display:block;width:100%;height:auto}
+#prev{position:absolute;left:8px;top:8px;width:84px;height:84px;image-rendering:pixelated;border:2px solid var(--accent);border-radius:4px;background:#000}
+.bar{height:8px;background:var(--panel);border-radius:4px;margin:8px 0;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent)}
+#status{color:var(--mute);min-height:1.5em;font-size:.95rem}
+#status.err{color:var(--bad)}
+#txt{min-height:4.2em;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0;font-size:1.6rem;letter-spacing:.04em;white-space:pre-wrap;word-break:break-all}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+button{flex:1;min-width:30%;font:inherit;padding:12px 8px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+button.main{background:var(--accent);color:#06233a;border-color:var(--accent);font-weight:700}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.5}
+details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:10px}
+summary{cursor:pointer}
+label{display:block;margin:8px 0 2px;color:var(--mute);font-size:.9rem}
+input[type=text],input[type=password]{width:100%;font:inherit;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text)}
+.chk{display:flex;gap:8px;align-items:center;color:var(--text);margin:8px 0}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>手語字母打字</h1>
+  <div class="stage">
+    <canvas id="view" width="480" height="640"></canvas>
+    <canvas id="prev" width="28" height="28" title="模型實際看到的畫面"></canvas>
+  </div>
+  <div class="bar"><i id="prog"></i></div>
+  <div id="status">按下「開始」並允許使用相機。</div>
+  <div id="txt" aria-live="polite"></div>
+  <div class="row"><button class="main" id="start">開始</button></div>
+  <div class="row">
+    <button id="bSpace">空白</button><button id="bBack">倒退</button><button id="bClear">清除</button>
+  </div>
+  <div class="row">
+    <button class="main" id="bSend">傳送到 Telegram</button><button id="bFlip">切換鏡頭</button>
+  </div>
+  <details>
+    <summary>辨識設定</summary>
+    <label class="chk"><input type="checkbox" id="eq" checked> 增強對比</label>
+    <label class="chk"><input type="checkbox" id="mir"> 左右翻轉模型輸入</label>
+    <small>比同一手勢卻老是認錯時，試試切換這兩項。左上角小圖就是模型看到的內容。</small>
+  </details>
+  <details>
+    <summary>Telegram 設定</summary>
+    <label for="tok">Bot token</label>
+    <input type="password" id="tok" autocomplete="off">
+    <label for="chat">Chat ID</label>
+    <input type="text" id="chat" inputmode="numeric" autocomplete="off">
+    <div class="row"><button id="bSave">儲存設定</button></div>
+    <small>只存在這支手機的瀏覽器裡。留空時，按「傳送」會開啟系統分享選單，選 Telegram 即可。</small>
+  </details>
+</main>
+
+<script>
+const LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXY".split("");  // 索引 9 = J，模型不會預測
+const MODEL_URL = "sign_mnist.onnx";
+const CONF = 0.6, HOLD = 1.2, REPEAT = 2.0;
+const $ = id => document.getElementById(id);
+
+const video = document.createElement("video");
+video.playsInline = true; video.muted = true;
+const view = $("view"), vctx = view.getContext("2d");
+const prev = $("prev"), pctx = prev.getContext("2d");
+const small = document.createElement("canvas"); small.width = small.height = 28;
+const sctx = small.getContext("2d", { willReadFrequently: true });
+
+let session, stream, facing = "user", running = false, busy = false;
+let last = { letter: null, conf: 0, ms: 0 };
+const hist = [];
+const typer = { text: "", cand: null, t0: 0, tc: 0, locked: false };
+
+function setStatus(msg, err) { const s = $("status"); s.textContent = msg; s.className = err ? "err" : ""; }
+function render() { $("txt").textContent = typer.text + "▏"; }
+
+/* ---------- 啟動 ---------- */
+async function start() {
+  $("start").disabled = true;
+  setStatus("載入模型…");
+  try {
+    ort.env.wasm.numThreads = 1;
+    session = await ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
+    await openCam();
+    running = true; $("start").hidden = true;
+    setStatus("把手放進畫面中央，比出字母。");
+    requestAnimationFrame(loop);
+  } catch (e) {
+    setStatus("啟動失敗：" + e.message, true);
+    $("start").disabled = false;
+  }
+}
+async function openCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  view.width = video.videoWidth; view.height = video.videoHeight;
+}
+
+/* ---------- 前處理與推論 ---------- */
+function equalize(g) {
+  const h = new Array(256).fill(0);
+  for (const v of g) h[v]++;
+  let c = 0, cdfMin = 0; const cdf = new Array(256);
+  for (let i = 0; i < 256; i++) { c += h[i]; cdf[i] = c; if (!cdfMin && c) cdfMin = c; }
+  const n = g.length, den = Math.max(1, n - cdfMin);
+  for (let i = 0; i < n; i++) g[i] = Math.round((cdf[g[i]] - cdfMin) / den * 255);
+}
+function softmax(a) {
+  const m = Math.max(...a), e = a.map(v => Math.exp(v - m)), s = e.reduce((x, y) => x + y, 0);
+  return e.map(v => v / s);
+}
+async function infer(x, y, side) {
+  sctx.imageSmoothingQuality = "high";
+  sctx.drawImage(video, x, y, side, side, 0, 0, 28, 28);   // 原始方向，不鏡像
+  const d = sctx.getImageData(0, 0, 28, 28).data;
+  let g = new Uint8Array(784);
+  for (let i = 0; i < 784; i++) g[i] = Math.round(0.299 * d[4*i] + 0.587 * d[4*i+1] + 0.114 * d[4*i+2]);
+  if ($("eq").checked) equalize(g);
+  if ($("mir").checked) {
+    const m = new Uint8Array(784);
+    for (let r = 0; r < 28; r++) for (let c = 0; c < 28; c++) m[r*28+c] = g[r*28+27-c];
+    g = m;
+  }
+  const img = pctx.createImageData(28, 28), f = new Float32Array(784);
+  for (let i = 0; i < 784; i++) {
+    f[i] = g[i] / 255;
+    img.data[4*i] = img.data[4*i+1] = img.data[4*i+2] = g[i]; img.data[4*i+3] = 255;
+  }
+  pctx.putImageData(img, 0, 0);
+
+  const t0 = performance.now();
+  const out = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", f, [1, 1, 28, 28]) });
+  const ms = performance.now() - t0;
+  const p = softmax(Array.from(out[session.outputNames[0]].data));
+  let idx = 0; for (let i = 1; i < p.length; i++) if (p[i] > p[idx]) idx = i;
+  const conf = p[idx];
+
+  hist.push(conf >= CONF ? idx : -1);
+  if (hist.length > 7) hist.shift();
+  const cnt = {}; hist.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
+  const top = +Object.keys(cnt).reduce((a, b) => cnt[a] >= cnt[b] ? a : b);
+  const stable = (top >= 0 && cnt[top] >= 5) ? (LABELS[top] || null) : null;
+  last = { letter: stable, conf, ms };
+  typerUpdate(stable, performance.now() / 1000);
+}
+
+/* ---------- 打字邏輯 ---------- */
+let progress = 0;
+function typerUpdate(letter, now) {
+  const t = typer;
+  if (!letter) { t.cand = null; t.locked = false; progress = 0; return; }
+  if (letter !== t.cand) { t.cand = letter; t.t0 = now; t.locked = false; progress = 0; return; }
+  if (t.locked) {
+    progress = 1;
+    if (now - t.tc >= REPEAT) { t.text += letter; t.tc = now; render(); }   // 維持不動可打雙字母
+    return;
+  }
+  progress = (now - t.t0) / HOLD;
+  if (progress >= 1) { t.text += letter; t.locked = true; t.tc = now; progress = 1; render(); }
+}
+
+/* ---------- 主迴圈 ---------- */
+function loop() {
+  if (!running) return;
+  const w = video.videoWidth, h = video.videoHeight;
+  if (w) {
+    if (view.width !== w) { view.width = w; view.height = h; }
+    const side = Math.round(Math.min(w, h) * 0.6), x = (w - side) >> 1, y = (h - side) >> 1;
+    vctx.save();
+    if (facing === "user") { vctx.translate(w, 0); vctx.scale(-1, 1); }   // 前鏡頭畫面像照鏡子
+    vctx.drawImage(video, 0, 0, w, h);
+    vctx.restore();
+    vctx.lineWidth = 3; vctx.strokeStyle = "#5cc8ff"; vctx.strokeRect(x, y, side, side);
+    vctx.font = "bold 28px sans-serif"; vctx.fillStyle = "#5cc8ff";
+    vctx.fillText(`${last.letter || "?"}  ${last.conf.toFixed(2)}  ${last.ms.toFixed(0)}ms`, x, y - 10);
+    $("prog").style.width = Math.min(progress, 1) * 100 + "%";
+    if (!busy) { busy = true; infer(x, y, side).catch(e => setStatus("辨識錯誤：" + e.message, true)).finally(() => busy = false); }
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ---------- Telegram ---------- */
+function loadCfg() { try { return JSON.parse(localStorage.getItem("tg") || "{}"); } catch { return {}; } }
+async function sendTG() {
+  const text = typer.text.trim();
+  if (!text) return setStatus("沒有內容可送出。");
+  const { token, chat } = loadCfg();
+  if (token && chat) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chat, text }) });
+      if (r.ok) { typer.text = ""; render(); return setStatus("已送出到 Telegram。"); }
+      setStatus(`Bot 送出失敗（HTTP ${r.status}），改用分享選單。`, true);
+    } catch { setStatus("Bot 連線失敗，改用分享選單。", true); }
+  }
+  if (navigator.share) {
+    try { await navigator.share({ text }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  location.href = "https://t.me/share/url?url=" + encodeURIComponent(text);
+}
+
+/* ---------- 按鈕 ---------- */
+$("start").onclick = start;
+$("bSpace").onclick = () => { typer.text += " "; render(); };
+$("bBack").onclick = () => { typer.text = typer.text.slice(0, -1); render(); };
+$("bClear").onclick = () => { typer.text = ""; render(); };
+$("bSend").onclick = sendTG;
+$("bFlip").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  if (running) { try { await openCam(); } catch (e) { setStatus("無法切換鏡頭：" + e.message, true); } }
+};
+$("bSave").onclick = () => {
+  try { localStorage.setItem("tg", JSON.stringify({ token: $("tok").value.trim(), chat: $("chat").value.trim() })); setStatus("Telegram 設定已儲存。"); }
+  catch { setStatus("此瀏覽器無法儲存設定。", true); }
+};
+{ const c = loadCfg(); $("tok").value = c.token || ""; $("chat").value = c.chat || ""; }
+render();
+</script>
+</body>
+</html>
