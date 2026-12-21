@@ -3,12 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>手語字母打字 (ResNet18 ONNX)</title>
+<title>手語字母打字</title>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
 <style>
 :root{--bg:#0f1b2d;--panel:#1a2b46;--line:#2e4468;--text:#eef3f9;--mute:#9db0c9;--accent:#5cc8ff;--bad:#ff8a80;
 box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,"Noto Sans TC","PingFang TC",sans-serif}
 main{max-width:520px;margin:0 auto;padding:12px}
 h1{font-size:1.15rem;margin:4px 0 10px}
@@ -23,6 +24,7 @@ h1{font-size:1.15rem;margin:4px 0 10px}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
 button{flex:1;min-width:30%;font:inherit;padding:12px 8px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
 button.main{background:var(--accent);color:#06233a;border-color:var(--accent);font-weight:700}
+button.stop{border-color:var(--bad);color:var(--bad)}
 button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 button:disabled{opacity:.5}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:10px}
@@ -38,13 +40,15 @@ small{color:var(--mute)}
   <h1>手語字母打字</h1>
   <div class="stage">
     <canvas id="view" width="480" height="640"></canvas>
-    <!-- 修改 1：預覽畫布尺寸改為 224x224 -->
-    <canvas id="prev" width="224" height="224" title="模型實際看到的畫面"></canvas>
+    <canvas id="prev" width="84" height="84" title="模型實際看到的手部裁切"></canvas>
   </div>
   <div class="bar"><i id="prog"></i></div>
   <div id="status">按下「開始」並允許使用相機。</div>
   <div id="txt" aria-live="polite"></div>
-  <div class="row"><button class="main" id="start">開始</button></div>
+  <div class="row">
+    <button class="main" id="start">開始</button>
+    <button class="stop" id="bStop" hidden>關閉相機</button>
+  </div>
   <div class="row">
     <button id="bSpace">空白</button><button id="bBack">倒退</button><button id="bClear">清除</button>
   </div>
@@ -53,8 +57,8 @@ small{color:var(--mute)}
   </div>
   <details>
     <summary>辨識設定</summary>
-    <label class="chk"><input type="checkbox" id="mir"> 左右翻轉模型輸入</label>
-    <small>比同一手勢卻老是認錯時，試試切換此項（前鏡頭建議勾選）。左上角小圖就是模型看到的彩色內容。</small>
+    <label class="chk"><input type="checkbox" id="mir"> 左右翻轉模型輸入（左手或老是認錯時試試）</label>
+    <small>左上角小圖就是模型看到的手部裁切。</small>
   </details>
   <details>
     <summary>Telegram 設定</summary>
@@ -67,52 +71,80 @@ small{color:var(--mute)}
   </details>
 </main>
 
-<script>
-// 修改 2：補齊完整的 26 個英文字母 A-Z，並指向你量化後的 asl_int8.onnx
-const LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
-const MODEL_URL = "asl_int8.onnx";
-const IMG_SIZE = 224;
-const MEAN = [0.485, 0.456, 0.406];
-const STD = [0.229, 0.224, 0.225];
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
-const CONF = 0.65, HOLD = 1.2, REPEAT = 2.0;
+const LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");   // 順序須與 class_mapping.json 一致
+const MODEL_URL = "asl_fp32.onnx";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const WASM_DIR = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const SIZE = 224, PAD = 1.3;
+const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
+const CONF = 0.6, HOLD = 1.0, REPEAT = 2.0, WIN = 5, NEED = 3;
 const $ = id => document.getElementById(id);
 
 const video = document.createElement("video");
 video.playsInline = true; video.muted = true;
 const view = $("view"), vctx = view.getContext("2d");
-const prev = $("prev"), pctx = prev.getContext("2d", { willReadFrequently: true });
+const prev = $("prev"), pctx = prev.getContext("2d");
+const crop = document.createElement("canvas"); crop.width = crop.height = SIZE;
+const cctx = crop.getContext("2d", { willReadFrequently: true });
 
-let session, stream, facing = "environment", running = false, busy = false;
-let last = { letter: null, conf: 0, ms: 0 };
+let session, landmarker, stream, facing = "environment", running = false, busy = false;
+let last = { letter: null, conf: 0, ms: 0 }, curBox = null, curPts = null;
 const hist = [];
 const typer = { text: "", cand: null, t0: 0, tc: 0, locked: false };
 
 function setStatus(msg, err) { const s = $("status"); s.textContent = msg; s.className = err ? "err" : ""; }
 function render() { $("txt").textContent = typer.text + "▏"; }
+function setBtns() { $("start").hidden = running; $("start").disabled = false; $("bStop").hidden = !running; }
 
-/* ---------- 啟動 ---------- */
+/* ---------- 啟動 / 關閉 ---------- */
+async function makeLandmarker() {
+  const fs = await FilesetResolver.forVisionTasks(WASM_DIR);
+  const mk = delegate => HandLandmarker.createFromOptions(fs, {
+    baseOptions: { modelAssetPath: HAND_MODEL, delegate }, runningMode: "VIDEO", numHands: 1 });
+  try { return await mk("GPU"); } catch { return await mk("CPU"); }
+}
+async function loadModels() {
+  ort.env.wasm.numThreads = 1;
+  [session, landmarker] = await Promise.all([
+    ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] }),
+    makeLandmarker()
+  ]);
+}
 async function start() {
   $("start").disabled = true;
   try {
     setStatus("開啟相機…");
     await openCam();
-    setStatus("載入量化模型 (asl_int8.onnx)…");
-    ort.env.wasm.numThreads = 1;
-    session = await ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
-    running = true; $("start").hidden = true;
-    setStatus("把手放進畫面中央框框內，比出字母。");
+    if (!session || !landmarker) { setStatus("載入模型…（首次需下載，請稍候）"); await loadModels(); }
+    running = true; setBtns();
+    setStatus("把手放進畫面，比出字母。");
     requestAnimationFrame(loop);
   } catch (e) {
-    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    releaseCam();
     setStatus("啟動失敗：" + e.name + "｜" + e.message, true);
-    $("start").disabled = false;
+    setBtns();
   }
 }
-
-async function openCam() {
+function releaseCam() {
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   video.srcObject = null;
+}
+function stopCam() {
+  running = false;
+  releaseCam();
+  vctx.clearRect(0, 0, view.width, view.height);
+  pctx.clearRect(0, 0, prev.width, prev.height);
+  hist.length = 0; curBox = curPts = null;
+  last = { letter: null, conf: 0, ms: 0 };
+  typer.cand = null; typer.locked = false; progress = 0; $("prog").style.width = "0";
+  setBtns();
+  setStatus("相機已關閉。按「開始」可重新開啟。");
+}
+async function openCam() {
+  releaseCam();
   const other = facing === "user" ? "environment" : "user";
   const tries = [
     [facing, { video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }],
@@ -131,53 +163,48 @@ async function openCam() {
   view.width = video.videoWidth; view.height = video.videoHeight;
 }
 
-/* ---------- 前處理與推論 (修改 3：改為 224x224 RGB NCHW + ImageNet 標準化) ---------- */
+/* ---------- 手部裁切與推論 ---------- */
+function handBox(lm, w, h) {
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const p of lm) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+  const cx = (x0 + x1) / 2 * w, cy = (y0 + y1) / 2 * h;
+  const side = Math.max((x1 - x0) * w, (y1 - y0) * h) * PAD;
+  return { x: cx - side / 2, y: cy - side / 2, side };
+}
 function softmax(a) {
   const m = Math.max(...a), e = a.map(v => Math.exp(v - m)), s = e.reduce((x, y) => x + y, 0);
   return e.map(v => v / s);
 }
-
-async function infer(x, y, side) {
-  pctx.save();
-  pctx.imageSmoothingQuality = "high";
-  if ($("mir").checked) {
-    pctx.translate(IMG_SIZE, 0);
-    pctx.scale(-1, 1);
-  }
-  // 直接將擷取區域繪製到 224x224 預覽畫布上，左上角小圖即顯示模型看到的彩色畫面
-  pctx.drawImage(video, x, y, side, side, 0, 0, IMG_SIZE, IMG_SIZE);
-  pctx.restore();
-
-  const d = pctx.getImageData(0, 0, IMG_SIZE, IMG_SIZE).data;
-  const area = IMG_SIZE * IMG_SIZE;
-  const f = new Float32Array(3 * area);
-
-  // 轉換為 PyTorch 標準 NCHW 格式 [1, 3, 224, 224] 並套用 ImageNet 標準化
-  for (let i = 0; i < area; i++) {
-    const r = d[4 * i] / 255.0;
-    const g = d[4 * i + 1] / 255.0;
-    const b = d[4 * i + 2] / 255.0;
-    f[i] = (r - MEAN[0]) / STD[0];            // R 通道
-    f[area + i] = (g - MEAN[1]) / STD[1];     // G 通道
-    f[2 * area + i] = (b - MEAN[2]) / STD[2]; // B 通道
-  }
-
-  const t0 = performance.now();
-  const inputTensor = new ort.Tensor("float32", f, [1, 3, IMG_SIZE, IMG_SIZE]);
-  const out = await session.run({ [session.inputNames[0]]: inputTensor });
-  const ms = performance.now() - t0;
-
-  const p = softmax(Array.from(out[session.outputNames[0]].data));
-  let idx = 0;
-  for (let i = 1; i < p.length; i++) if (p[i] > p[idx]) idx = i;
-  const conf = p[idx];
-
-  hist.push(conf >= CONF ? idx : -1);
-  if (hist.length > 7) hist.shift();
+function pushHist(v) { hist.push(v); if (hist.length > WIN) hist.shift(); }
+function stableLetter() {
   const cnt = {}; hist.forEach(v => cnt[v] = (cnt[v] || 0) + 1);
-  const top = +Object.keys(cnt).reduce((a, b) => cnt[a] >= cnt[b] ? a : b);
-  const stable = (top >= 0 && cnt[top] >= 5) ? (LABELS[top] || null) : null;
-  last = { letter: stable, conf, ms };
+  const keys = Object.keys(cnt); if (!keys.length) return null;
+  const top = +keys.reduce((a, b) => cnt[a] >= cnt[b] ? a : b);
+  return (top >= 0 && cnt[top] >= NEED) ? (LABELS[top] || null) : null;
+}
+async function infer(b) {
+  cctx.save();
+  cctx.fillStyle = "#808080"; cctx.fillRect(0, 0, SIZE, SIZE);
+  if ($("mir").checked) { cctx.translate(SIZE, 0); cctx.scale(-1, 1); }
+  cctx.drawImage(video, b.x, b.y, b.side, b.side, 0, 0, SIZE, SIZE);
+  cctx.restore();
+  pctx.drawImage(crop, 0, 0, prev.width, prev.height);
+
+  const d = cctx.getImageData(0, 0, SIZE, SIZE).data, px = SIZE * SIZE, f = new Float32Array(3 * px);
+  for (let i = 0; i < px; i++) {
+    f[i]          = (d[4*i]   / 255 - MEAN[0]) / STD[0];
+    f[px + i]     = (d[4*i+1] / 255 - MEAN[1]) / STD[1];
+    f[2 * px + i] = (d[4*i+2] / 255 - MEAN[2]) / STD[2];
+  }
+  const t0 = performance.now();
+  const out = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", f, [1, 3, SIZE, SIZE]) });
+  const ms = performance.now() - t0;
+  if (!running) return;
+  const p = softmax(Array.from(out[session.outputNames[0]].data));
+  let idx = 0; for (let i = 1; i < p.length; i++) if (p[i] > p[idx]) idx = i;
+  pushHist(p[idx] >= CONF ? idx : -1);
+  const stable = stableLetter();
+  last = { letter: stable, conf: p[idx], ms };
   typerUpdate(stable, performance.now() / 1000);
 }
 
@@ -189,7 +216,7 @@ function typerUpdate(letter, now) {
   if (letter !== t.cand) { t.cand = letter; t.t0 = now; t.locked = false; progress = 0; return; }
   if (t.locked) {
     progress = 1;
-    if (now - t.tc >= REPEAT) { t.text += letter; t.tc = now; render(); }
+    if (now - t.tc >= REPEAT) { t.text += letter; t.tc = now; render(); }   // 維持不動可打雙字母
     return;
   }
   progress = (now - t.t0) / HOLD;
@@ -202,16 +229,36 @@ function loop() {
   const w = video.videoWidth, h = video.videoHeight;
   if (w) {
     if (view.width !== w) { view.width = w; view.height = h; }
-    const side = Math.round(Math.min(w, h) * 0.6), x = (w - side) >> 1, y = (h - side) >> 1;
+    const mirror = facing === "user", mx = x => mirror ? w - x : x;
     vctx.save();
-    if (facing === "user") { vctx.translate(w, 0); vctx.scale(-1, 1); }
+    if (mirror) { vctx.translate(w, 0); vctx.scale(-1, 1); }   // 前鏡頭畫面像照鏡子
     vctx.drawImage(video, 0, 0, w, h);
     vctx.restore();
-    vctx.lineWidth = 3; vctx.strokeStyle = "#5cc8ff"; vctx.strokeRect(x, y, side, side);
+
+    if (!busy) {
+      let lm = null;
+      try { lm = landmarker.detectForVideo(video, performance.now()).landmarks[0]; } catch (e) {}
+      if (lm) {
+        curPts = lm; curBox = handBox(lm, w, h);
+        busy = true;
+        infer(curBox).catch(e => setStatus("辨識錯誤：" + e.message, true)).finally(() => busy = false);
+      } else {
+        curPts = curBox = null; pushHist(-1);
+        last = { letter: null, conf: 0, ms: 0 };
+        typerUpdate(null, performance.now() / 1000);
+      }
+    }
+    if (curBox) {
+      const b = curBox;
+      vctx.lineWidth = 3; vctx.strokeStyle = "#5cc8ff";
+      vctx.strokeRect(mirror ? w - b.x - b.side : b.x, b.y, b.side, b.side);
+      vctx.fillStyle = "#ffd54f";
+      for (const p of curPts) { vctx.beginPath(); vctx.arc(mx(p.x * w), p.y * h, 4, 0, 7); vctx.fill(); }
+    }
     vctx.font = "bold 28px sans-serif"; vctx.fillStyle = "#5cc8ff";
-    vctx.fillText(`${last.letter || "?"}  ${last.conf.toFixed(2)}  ${last.ms.toFixed(0)}ms`, x, y - 10);
+    vctx.fillText(curBox ? `${last.letter || "?"}  ${last.conf.toFixed(2)}  ${last.ms.toFixed(0)}ms` : "沒偵測到手",
+      curBox ? Math.max(8, mx(curBox.x + (mirror ? curBox.side : 0))) : 100, curBox ? Math.max(32, curBox.y - 10) : 40);
     $("prog").style.width = Math.min(progress, 1) * 100 + "%";
-    if (!busy) { busy = true; infer(x, y, side).catch(e => setStatus("辨識錯誤：" + e.message, true)).finally(() => busy = false); }
   }
   requestAnimationFrame(loop);
 }
@@ -239,6 +286,7 @@ async function sendTG() {
 
 /* ---------- 按鈕 ---------- */
 $("start").onclick = start;
+$("bStop").onclick = stopCam;
 $("bSpace").onclick = () => { typer.text += " "; render(); };
 $("bBack").onclick = () => { typer.text = typer.text.slice(0, -1); render(); };
 $("bClear").onclick = () => { typer.text = ""; render(); };
