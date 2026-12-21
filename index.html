@@ -3,8 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>手語字母打字</title>
-<meta name="claude:search" content="手機瀏覽器上的手語字母辨識打字工具。用相機比出手語字母，連續維持手勢即可打字，並可傳送到 Telegram。">
+<title>手語字母打字 (ResNet18 ONNX)</title>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
 <style>
 :root{--bg:#0f1b2d;--panel:#1a2b46;--line:#2e4468;--text:#eef3f9;--mute:#9db0c9;--accent:#5cc8ff;--bad:#ff8a80;
@@ -15,7 +14,7 @@ main{max-width:520px;margin:0 auto;padding:12px}
 h1{font-size:1.15rem;margin:4px 0 10px}
 .stage{position:relative;border-radius:10px;overflow:hidden;background:#000}
 #view{display:block;width:100%;height:auto}
-#prev{position:absolute;left:8px;top:8px;width:84px;height:84px;image-rendering:pixelated;border:2px solid var(--accent);border-radius:4px;background:#000}
+#prev{position:absolute;left:8px;top:8px;width:84px;height:84px;border:2px solid var(--accent);border-radius:4px;background:#000}
 .bar{height:8px;background:var(--panel);border-radius:4px;margin:8px 0;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:var(--accent)}
 #status{color:var(--mute);min-height:1.5em;font-size:.95rem}
@@ -39,7 +38,8 @@ small{color:var(--mute)}
   <h1>手語字母打字</h1>
   <div class="stage">
     <canvas id="view" width="480" height="640"></canvas>
-    <canvas id="prev" width="28" height="28" title="模型實際看到的畫面"></canvas>
+    <!-- 修改 1：預覽畫布尺寸改為 224x224 -->
+    <canvas id="prev" width="224" height="224" title="模型實際看到的畫面"></canvas>
   </div>
   <div class="bar"><i id="prog"></i></div>
   <div id="status">按下「開始」並允許使用相機。</div>
@@ -53,9 +53,8 @@ small{color:var(--mute)}
   </div>
   <details>
     <summary>辨識設定</summary>
-    <label class="chk"><input type="checkbox" id="eq" checked> 增強對比</label>
     <label class="chk"><input type="checkbox" id="mir"> 左右翻轉模型輸入</label>
-    <small>比同一手勢卻老是認錯時，試試切換這兩項。左上角小圖就是模型看到的內容。</small>
+    <small>比同一手勢卻老是認錯時，試試切換此項（前鏡頭建議勾選）。左上角小圖就是模型看到的彩色內容。</small>
   </details>
   <details>
     <summary>Telegram 設定</summary>
@@ -69,17 +68,20 @@ small{color:var(--mute)}
 </main>
 
 <script>
-const LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXY".split("");  // 索引 9 = J，模型不會預測
-const MODEL_URL = "sign_mnist.onnx";
-const CONF = 0.6, HOLD = 1.2, REPEAT = 2.0;
+// 修改 2：補齊完整的 26 個英文字母 A-Z，並指向你量化後的 asl_int8.onnx
+const LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+const MODEL_URL = "asl_int8.onnx";
+const IMG_SIZE = 224;
+const MEAN = [0.485, 0.456, 0.406];
+const STD = [0.229, 0.224, 0.225];
+
+const CONF = 0.65, HOLD = 1.2, REPEAT = 2.0;
 const $ = id => document.getElementById(id);
 
 const video = document.createElement("video");
 video.playsInline = true; video.muted = true;
 const view = $("view"), vctx = view.getContext("2d");
-const prev = $("prev"), pctx = prev.getContext("2d");
-const small = document.createElement("canvas"); small.width = small.height = 28;
-const sctx = small.getContext("2d", { willReadFrequently: true });
+const prev = $("prev"), pctx = prev.getContext("2d", { willReadFrequently: true });
 
 let session, stream, facing = "environment", running = false, busy = false;
 let last = { letter: null, conf: 0, ms: 0 };
@@ -95,11 +97,11 @@ async function start() {
   try {
     setStatus("開啟相機…");
     await openCam();
-    setStatus("載入模型…");
+    setStatus("載入量化模型 (asl_int8.onnx)…");
     ort.env.wasm.numThreads = 1;
     session = await ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
     running = true; $("start").hidden = true;
-    setStatus("把手放進畫面中央，比出字母。");
+    setStatus("把手放進畫面中央框框內，比出字母。");
     requestAnimationFrame(loop);
   } catch (e) {
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
@@ -107,6 +109,7 @@ async function start() {
     $("start").disabled = false;
   }
 }
+
 async function openCam() {
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   video.srcObject = null;
@@ -128,43 +131,45 @@ async function openCam() {
   view.width = video.videoWidth; view.height = video.videoHeight;
 }
 
-/* ---------- 前處理與推論 ---------- */
-function equalize(g) {
-  const h = new Array(256).fill(0);
-  for (const v of g) h[v]++;
-  let c = 0, cdfMin = 0; const cdf = new Array(256);
-  for (let i = 0; i < 256; i++) { c += h[i]; cdf[i] = c; if (!cdfMin && c) cdfMin = c; }
-  const n = g.length, den = Math.max(1, n - cdfMin);
-  for (let i = 0; i < n; i++) g[i] = Math.round((cdf[g[i]] - cdfMin) / den * 255);
-}
+/* ---------- 前處理與推論 (修改 3：改為 224x224 RGB NCHW + ImageNet 標準化) ---------- */
 function softmax(a) {
   const m = Math.max(...a), e = a.map(v => Math.exp(v - m)), s = e.reduce((x, y) => x + y, 0);
   return e.map(v => v / s);
 }
+
 async function infer(x, y, side) {
-  sctx.imageSmoothingQuality = "high";
-  sctx.drawImage(video, x, y, side, side, 0, 0, 28, 28);   // 原始方向，不鏡像
-  const d = sctx.getImageData(0, 0, 28, 28).data;
-  let g = new Uint8Array(784);
-  for (let i = 0; i < 784; i++) g[i] = Math.round(0.299 * d[4*i] + 0.587 * d[4*i+1] + 0.114 * d[4*i+2]);
-  if ($("eq").checked) equalize(g);
+  pctx.save();
+  pctx.imageSmoothingQuality = "high";
   if ($("mir").checked) {
-    const m = new Uint8Array(784);
-    for (let r = 0; r < 28; r++) for (let c = 0; c < 28; c++) m[r*28+c] = g[r*28+27-c];
-    g = m;
+    pctx.translate(IMG_SIZE, 0);
+    pctx.scale(-1, 1);
   }
-  const img = pctx.createImageData(28, 28), f = new Float32Array(784);
-  for (let i = 0; i < 784; i++) {
-    f[i] = g[i] / 255;
-    img.data[4*i] = img.data[4*i+1] = img.data[4*i+2] = g[i]; img.data[4*i+3] = 255;
+  // 直接將擷取區域繪製到 224x224 預覽畫布上，左上角小圖即顯示模型看到的彩色畫面
+  pctx.drawImage(video, x, y, side, side, 0, 0, IMG_SIZE, IMG_SIZE);
+  pctx.restore();
+
+  const d = pctx.getImageData(0, 0, IMG_SIZE, IMG_SIZE).data;
+  const area = IMG_SIZE * IMG_SIZE;
+  const f = new Float32Array(3 * area);
+
+  // 轉換為 PyTorch 標準 NCHW 格式 [1, 3, 224, 224] 並套用 ImageNet 標準化
+  for (let i = 0; i < area; i++) {
+    const r = d[4 * i] / 255.0;
+    const g = d[4 * i + 1] / 255.0;
+    const b = d[4 * i + 2] / 255.0;
+    f[i] = (r - MEAN[0]) / STD[0];            // R 通道
+    f[area + i] = (g - MEAN[1]) / STD[1];     // G 通道
+    f[2 * area + i] = (b - MEAN[2]) / STD[2]; // B 通道
   }
-  pctx.putImageData(img, 0, 0);
 
   const t0 = performance.now();
-  const out = await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", f, [1, 1, 28, 28]) });
+  const inputTensor = new ort.Tensor("float32", f, [1, 3, IMG_SIZE, IMG_SIZE]);
+  const out = await session.run({ [session.inputNames[0]]: inputTensor });
   const ms = performance.now() - t0;
+
   const p = softmax(Array.from(out[session.outputNames[0]].data));
-  let idx = 0; for (let i = 1; i < p.length; i++) if (p[i] > p[idx]) idx = i;
+  let idx = 0;
+  for (let i = 1; i < p.length; i++) if (p[i] > p[idx]) idx = i;
   const conf = p[idx];
 
   hist.push(conf >= CONF ? idx : -1);
@@ -184,7 +189,7 @@ function typerUpdate(letter, now) {
   if (letter !== t.cand) { t.cand = letter; t.t0 = now; t.locked = false; progress = 0; return; }
   if (t.locked) {
     progress = 1;
-    if (now - t.tc >= REPEAT) { t.text += letter; t.tc = now; render(); }   // 維持不動可打雙字母
+    if (now - t.tc >= REPEAT) { t.text += letter; t.tc = now; render(); }
     return;
   }
   progress = (now - t.t0) / HOLD;
@@ -199,7 +204,7 @@ function loop() {
     if (view.width !== w) { view.width = w; view.height = h; }
     const side = Math.round(Math.min(w, h) * 0.6), x = (w - side) >> 1, y = (h - side) >> 1;
     vctx.save();
-    if (facing === "user") { vctx.translate(w, 0); vctx.scale(-1, 1); }   // 前鏡頭畫面像照鏡子
+    if (facing === "user") { vctx.translate(w, 0); vctx.scale(-1, 1); }
     vctx.drawImage(video, 0, 0, w, h);
     vctx.restore();
     vctx.lineWidth = 3; vctx.strokeStyle = "#5cc8ff"; vctx.strokeRect(x, y, side, side);
