@@ -15,7 +15,6 @@ main{max-width:520px;margin:0 auto;padding:12px}
 h1{font-size:1.15rem;margin:4px 0 10px}
 .stage{position:relative;border-radius:10px;overflow:hidden;background:#000}
 #view{display:block;width:100%;height:auto}
-#prev{position:absolute;left:8px;top:8px;width:84px;height:84px;border:2px solid var(--accent);border-radius:4px;background:#000}
 .bar{height:8px;background:var(--panel);border-radius:4px;margin:8px 0;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:var(--accent)}
 #status{color:var(--mute);min-height:1.5em;font-size:.95rem}
@@ -40,7 +39,6 @@ small{color:var(--mute)}
   <h1>手語字母打字</h1>
   <div class="stage">
     <canvas id="view" width="480" height="640"></canvas>
-    <canvas id="prev" width="84" height="84" title="模型實際看到的手部裁切"></canvas>
   </div>
   <div class="bar"><i id="prog"></i></div>
   <div id="status">按下「開始」並允許使用相機。</div>
@@ -58,7 +56,6 @@ small{color:var(--mute)}
   <details>
     <summary>辨識設定</summary>
     <label class="chk"><input type="checkbox" id="mir"> 左右翻轉模型輸入（左手或老是認錯時試試）</label>
-    <small>左上角小圖就是模型看到的手部裁切。</small>
   </details>
   <details>
     <summary>Telegram 設定</summary>
@@ -86,7 +83,6 @@ const $ = id => document.getElementById(id);
 const video = document.createElement("video");
 video.playsInline = true; video.muted = true;
 const view = $("view"), vctx = view.getContext("2d");
-const prev = $("prev"), pctx = prev.getContext("2d");
 const crop = document.createElement("canvas"); crop.width = crop.height = SIZE;
 const cctx = crop.getContext("2d", { willReadFrequently: true });
 
@@ -136,7 +132,6 @@ function stopCam() {
   running = false;
   releaseCam();
   vctx.clearRect(0, 0, view.width, view.height);
-  pctx.clearRect(0, 0, prev.width, prev.height);
   hist.length = 0; curBox = curPts = null;
   last = { letter: null, conf: 0, ms: 0 };
   typer.cand = null; typer.locked = false; progress = 0; $("prog").style.width = "0";
@@ -188,7 +183,6 @@ async function infer(b) {
   if ($("mir").checked) { cctx.translate(SIZE, 0); cctx.scale(-1, 1); }
   cctx.drawImage(video, b.x, b.y, b.side, b.side, 0, 0, SIZE, SIZE);
   cctx.restore();
-  pctx.drawImage(crop, 0, 0, prev.width, prev.height);
 
   const d = cctx.getImageData(0, 0, SIZE, SIZE).data, px = SIZE * SIZE, f = new Float32Array(3 * px);
   for (let i = 0; i < px; i++) {
